@@ -5,15 +5,25 @@ repo_root="$(cd "$(dirname "$0")/.." && pwd)"
 export BLOOD_JOBS="${BLOOD_JOBS:-2}"
 export BLOOD_TOOLCHAIN="${BLOOD_TOOLCHAIN:-0.0.26}"
 
+if ! command -v jq >/dev/null 2>&1; then
+    echo "FAIL [setup] jq is required for structured JSON diagnostic verification" >&2
+    exit 1
+fi
+
 if [[ -n "${BLOOD:-}" ]]; then
     blood_bin="$BLOOD"
 else
     path_blood="$(command -v blood 2>/dev/null || true)"
     path_ver=""
+    path_prog=""
+    path_num=""
     if [[ -n "$path_blood" ]]; then
         path_ver="$("$path_blood" --version 2>/dev/null || true)"
+        if [[ -n "$path_ver" ]]; then
+            read -r path_prog path_num _ <<< "$path_ver"
+        fi
     fi
-    if [[ "$path_ver" == *"blood ${BLOOD_TOOLCHAIN}"* ]]; then
+    if [[ "$path_prog" == "blood" && "$path_num" == "$BLOOD_TOOLCHAIN" ]]; then
         blood_bin="$path_blood"
     elif [[ -x "$HOME/.blood/toolchains/v${BLOOD_TOOLCHAIN}/blood" ]]; then
         blood_bin="$HOME/.blood/toolchains/v${BLOOD_TOOLCHAIN}/blood"
@@ -72,40 +82,63 @@ run_positive() {
     local label="$1"
     local lib_blood="$2"
     write_probe "$lib_blood"
-    local output
-    if output="$(cd "$ws_dir" && "$blood_bin" --db "$tmp_dir/.store" check probe 2>&1)"; then
+    local json_out=""
+    local err_file="$tmp_dir/probe.stderr"
+    local rc=0
+    set +e
+    json_out="$(cd "$ws_dir" && "$blood_bin" --db "$tmp_dir/.store" check --json probe 2>"$err_file")"
+    rc=$?
+    set -e
+    if [[ "$rc" -eq 0 ]] && printf '%s\n' "$json_out" | jq -e '.ok == true and .stage == "check" and ((.diagnostics | length) == 0)' >/dev/null 2>&1; then
         echo "PASS [positive control] $label"
         pass_count=$((pass_count + 1))
     else
-        echo "FAIL [positive control] $label failed unexpectedly:" >&2
-        echo "$output" >&2
+        echo "FAIL [positive control] $label failed unexpectedly (exit $rc):" >&2
+        echo "$json_out" >&2
+        cat "$err_file" >&2
         fail_count=$((fail_count + 1))
     fi
 }
 
 run_negative() {
     local label="$1"
-    local expected_token="$2"
+    local expected_code="$2"
     local lib_blood="$3"
     write_probe "$lib_blood"
-    local output
+    local json_out=""
+    local err_file="$tmp_dir/probe.stderr"
     local rc=0
     set +e
-    output="$(cd "$ws_dir" && "$blood_bin" --db "$tmp_dir/.store" check probe 2>&1)"
+    json_out="$(cd "$ws_dir" && "$blood_bin" --db "$tmp_dir/.store" check --json probe 2>"$err_file")"
     rc=$?
     set -e
     if [[ "$rc" -eq 0 ]]; then
         echo "FAIL [compile-fail] $label unexpectedly compiled" >&2
-        echo "$output" >&2
+        echo "$json_out" >&2
         fail_count=$((fail_count + 1))
         return
     fi
-    if [[ "$output" == *"$expected_token"* ]]; then
-        echo "PASS [compile-fail] $label rejected with $expected_token"
+
+    # Blood 0.0.26 emits structured JSON with string diagnostics like
+    # "[check] rejected privacy_violation: ..."; also accept object diagnostics with `.code`.
+    if printf '%s\n' "$json_out" | jq -e --arg code "$expected_code" '
+        def diag_code:
+            if type == "object" and has("code") then (.code // "")
+            elif type == "string" then ((try capture("^\\[[a-z_]+\\] rejected (?<code>[a-z_]+):") catch null).code // "")
+            else "" end;
+        .ok == false
+        and .stage == "check"
+        and ((.diagnostics | length) > 0)
+        and (([.diagnostics[] | diag_code] | index("syntax_error")) == null)
+        and (all(.diagnostics[]; (tostring | contains("syntax_error")) | not))
+        and (([.diagnostics[] | diag_code] | index($code)) != null)
+    ' >/dev/null 2>&1; then
+        echo "PASS [compile-fail] $label rejected with $expected_code"
         pass_count=$((pass_count + 1))
     else
-        echo "FAIL [compile-fail] $label failed, but without expected diagnostic '$expected_token':" >&2
-        echo "$output" >&2
+        echo "FAIL [compile-fail] $label failed, but JSON diagnostics did not confirm '$expected_code' without syntax_error:" >&2
+        echo "$json_out" >&2
+        cat "$err_file" >&2
         fail_count=$((fail_count + 1))
     fi
 }
@@ -139,6 +172,21 @@ pub fn leak_track(limits: kinematics.ChassisLimits) -> i32 {
     limits.track_width_mm
 }'
 
+run_negative "destructure_chassis_limits_private_fields" "privacy_violation" 'namespace probe
+
+pub fn unpack_limits(limits: kinematics.ChassisLimits) -> i32 {
+    let kinematics.ChassisLimits { track_width_mm, .. } = limits
+    track_width_mm
+}'
+
+run_negative "assign_chassis_limits_private_field" "sealed_field_write" 'namespace probe
+
+pub fn tamper_watchdog(limits: kinematics.ChassisLimits) -> kinematics.ChassisLimits {
+    let copy = limits
+    copy.watchdog_timeout_ms = 999_999u64
+    copy
+}'
+
 run_negative "forge_wheel_command_private_fields" "privacy_violation" 'namespace probe
 
 pub fn bypass_interlock() -> kinematics.WheelCommand {
@@ -162,6 +210,22 @@ run_negative "read_wheel_command_private_field" "sealed_field_read" 'namespace p
 
 pub fn leak_left_speed(cmd: kinematics.WheelCommand) -> i32 {
     cmd.left_mm_per_s
+}'
+
+run_negative "destructure_wheel_command_private_fields" "privacy_violation" 'namespace probe
+
+pub fn unpack_command(cmd: kinematics.WheelCommand) -> i32 {
+    match cmd {
+        kinematics.WheelCommand { left_mm_per_s, .. } => left_mm_per_s
+    }
+}'
+
+run_negative "assign_wheel_command_private_field" "sealed_field_write" 'namespace probe
+
+pub fn tamper_left_speed(cmd: kinematics.WheelCommand) -> kinematics.WheelCommand {
+    let copy = cmd
+    copy.left_mm_per_s = 500i32
+    copy
 }'
 
 echo "Compile-fail proof summary: $pass_count passed, $fail_count failed"

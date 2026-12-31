@@ -1,7 +1,52 @@
 namespace kinematics
 
-priv fn abs_i64_test(value: i64) -> i64 {
+priv fn abs_i64_test(value: i64) -> i64
+    requires value > std.i64.MIN
+{
     if value < 0i64 { -value } else { value }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_from_switches(switches: SafetySwitches) -> SafetyInterlock {
+    SafetyInterlock.from_switches(switches)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_twist_new(
+    linear_mm_per_s: i32,
+    angular_mrad_per_s: i32,
+    issued_at_ms: u64,
+) -> TwistRequest {
+    TwistRequest.new(linear_mm_per_s, angular_mrad_per_s, issued_at_ms)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_is_command_fresh(
+    limits: ChassisLimits,
+    issued_at_ms: u64,
+    now_ms: u64,
+) -> bool {
+    limits.is_command_fresh(issued_at_ms, now_ms)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_wheel_zero(reason: StopReason) -> WheelCommand {
+    WheelCommand.zero(reason)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_is_stopped(cmd: WheelCommand) -> bool {
+    cmd.is_stopped()
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_resolve_command(
+    limits: ChassisLimits,
+    request: TwistRequest,
+    interlock: SafetyInterlock,
+    now_ms: u64,
+) -> WheelCommand {
+    limits.resolve_command(request, interlock, now_ms)
 }
 
 priv fn draw_velocity_i32(mut t: std.Tape) -> i32 {
@@ -181,10 +226,11 @@ priv fn check_command_invariants(
 priv fn check_tape_case(mut t: std.Tape) -> bool {
     let track_width_mm: i32 = t.uint_span(1u64, MAX_TRACK_WIDTH_MM.to_i64().to_u64()).to_i64().to_i32()
     let max_wheel_mm_per_s: i32 = t.uint_span(1u64, MAX_WHEEL_SPEED_MM_PER_S.to_i64().to_u64()).to_i64().to_i32()
-    let watchdog_timeout_ms: u64 = match t.pick(3u64) {
-        0u64 => t.uint_span(1u64, 5_000u64)
-        1u64 => 1u64
-        _ => t.uint_span(1u64, std.u64.MAX)
+    let watchdog_timeout_ms: u64 = match t.pick(4u64) {
+        0u64 => 1u64
+        1u64 => MAX_WATCHDOG_TIMEOUT_MS
+        2u64 => t.uint_span(1u64, 1_000u64)
+        _ => t.uint_span(1u64, MAX_WATCHDOG_TIMEOUT_MS)
     }
     let linear_mm_per_s: i32 = draw_velocity_i32(mut t)
     let angular_mrad_per_s: i32 = draw_velocity_i32(mut t)
@@ -202,17 +248,45 @@ priv fn check_tape_case(mut t: std.Tape) -> bool {
     )
 }
 
-test "ChassisLimits rejects zero, negative, and out-of-range parameters" {
+test "ChassisLimits validates boundary endpoints and rejects invalid parameters" {
     assert (try ChassisLimits.build(0i32, 500i32, 250u64)) is .Err(ChassisConfigError.TrackWidthInvalid)
     assert (try ChassisLimits.build(-240i32, 500i32, 250u64)) is .Err(ChassisConfigError.TrackWidthInvalid)
+    assert (try ChassisLimits.build(std.i32.MIN, 500i32, 250u64)) is .Err(ChassisConfigError.TrackWidthInvalid)
     assert (try ChassisLimits.build(MAX_TRACK_WIDTH_MM + 1i32, 500i32, 250u64)) is .Err(ChassisConfigError.TrackWidthInvalid)
+    assert (try ChassisLimits.build(std.i32.MAX, 500i32, 250u64)) is .Err(ChassisConfigError.TrackWidthInvalid)
+
     assert (try ChassisLimits.build(240i32, 0i32, 250u64)) is .Err(ChassisConfigError.MaxWheelSpeedInvalid)
     assert (try ChassisLimits.build(240i32, -100i32, 250u64)) is .Err(ChassisConfigError.MaxWheelSpeedInvalid)
+    assert (try ChassisLimits.build(240i32, std.i32.MIN, 250u64)) is .Err(ChassisConfigError.MaxWheelSpeedInvalid)
     assert (try ChassisLimits.build(240i32, MAX_WHEEL_SPEED_MM_PER_S + 1i32, 250u64)) is .Err(ChassisConfigError.MaxWheelSpeedInvalid)
+    assert (try ChassisLimits.build(240i32, std.i32.MAX, 250u64)) is .Err(ChassisConfigError.MaxWheelSpeedInvalid)
+
     assert (try ChassisLimits.build(240i32, 500i32, 0u64)) is .Err(ChassisConfigError.WatchdogTimeoutInvalid)
+    assert (try ChassisLimits.build(240i32, 500i32, MAX_WATCHDOG_TIMEOUT_MS + 1u64)) is .Err(ChassisConfigError.WatchdogTimeoutInvalid)
+    assert (try ChassisLimits.build(240i32, 500i32, std.u64.MAX)) is .Err(ChassisConfigError.WatchdogTimeoutInvalid)
+
+    let .Ok(min_limits) = try ChassisLimits.build(1i32, 1i32, 1u64) else {
+        assert false
+        return
+    }
+    assert min_limits.track_width_mm() == 1i32
+    assert min_limits.max_wheel_mm_per_s() == 1i32
+    assert min_limits.watchdog_timeout_ms() == 1u64
+
+    let .Ok(max_limits) = try ChassisLimits.build(
+        MAX_TRACK_WIDTH_MM,
+        MAX_WHEEL_SPEED_MM_PER_S,
+        MAX_WATCHDOG_TIMEOUT_MS,
+    ) else {
+        assert false
+        return
+    }
+    assert max_limits.track_width_mm() == MAX_TRACK_WIDTH_MM
+    assert max_limits.max_wheel_mm_per_s() == MAX_WHEEL_SPEED_MM_PER_S
+    assert max_limits.watchdog_timeout_ms() == MAX_WATCHDOG_TIMEOUT_MS
 }
 
-test "SafetyInterlock.from_switches enforces emergency stop precedence over bumpers" {
+test "SafetyInterlock.from_switches covers full switch truth table" {
     assert SafetyInterlock.from_switches(SafetySwitches {
         estop_active: false
         left_bumper_pressed: false
@@ -241,8 +315,72 @@ test "SafetyInterlock.from_switches enforces emergency stop precedence over bump
     assert SafetyInterlock.from_switches(SafetySwitches {
         estop_active: true
         left_bumper_pressed: true
+        right_bumper_pressed: false
+    }) == .EmergencyStop
+    assert SafetyInterlock.from_switches(SafetySwitches {
+        estop_active: true
+        left_bumper_pressed: false
         right_bumper_pressed: true
     }) == .EmergencyStop
+    assert SafetyInterlock.from_switches(SafetySwitches {
+        estop_active: true
+        left_bumper_pressed: true
+        right_bumper_pressed: true
+    }) == .EmergencyStop
+}
+
+test "real-time control hot paths satisfy zero-allocation budget" {
+    let .Ok(limits) = try ChassisLimits.build(240i32, 500i32, 250u64) else {
+        assert false
+        return
+    }
+    let armed = zero_alloc_from_switches(SafetySwitches {
+        estop_active: false
+        left_bumper_pressed: false
+        right_bumper_pressed: false
+    })
+    let bumper = zero_alloc_from_switches(SafetySwitches {
+        estop_active: false
+        left_bumper_pressed: true
+        right_bumper_pressed: true
+    })
+    let estop = zero_alloc_from_switches(SafetySwitches {
+        estop_active: true
+        left_bumper_pressed: false
+        right_bumper_pressed: true
+    })
+    assert armed == .Armed
+    assert bumper == .BumperTriggered { trigger: .Both }
+    assert estop == .EmergencyStop
+
+    let active_req = zero_alloc_twist_new(300i32, 500i32, 1_000u64)
+    let scaled_req = zero_alloc_twist_new(400i32, 2_500i32, 1_000u64)
+    let future_req = zero_alloc_twist_new(400i32, 0i32, 1_200u64)
+    assert zero_alloc_is_command_fresh(limits, 1_000u64, 1_249u64)
+    assert !zero_alloc_is_command_fresh(limits, 1_000u64, 1_250u64)
+
+    let active_cmd = zero_alloc_resolve_command(limits, active_req, armed, 1_100u64)
+    let scaled_cmd = zero_alloc_resolve_command(limits, scaled_req, armed, 1_100u64)
+    let estop_cmd = zero_alloc_resolve_command(limits, active_req, estop, 1_100u64)
+    let bumper_cmd = zero_alloc_resolve_command(limits, active_req, bumper, 1_100u64)
+    let future_cmd = zero_alloc_resolve_command(limits, future_req, armed, 1_100u64)
+    let stale_cmd = zero_alloc_resolve_command(limits, active_req, armed, 1_250u64)
+    let manual_zero = zero_alloc_wheel_zero(.EmergencyStop)
+
+    assert active_cmd.status() == .Active
+    assert !zero_alloc_is_stopped(active_cmd)
+    assert scaled_cmd.status() == .ScaledToLimit
+    assert !zero_alloc_is_stopped(scaled_cmd)
+    assert estop_cmd.status() == .Stopped { reason: .EmergencyStop }
+    assert zero_alloc_is_stopped(estop_cmd)
+    assert bumper_cmd.status() == .Stopped { reason: .BumperContact { trigger: .Both } }
+    assert zero_alloc_is_stopped(bumper_cmd)
+    assert future_cmd.status() == .Stopped { reason: .TimestampInFuture }
+    assert zero_alloc_is_stopped(future_cmd)
+    assert stale_cmd.status() == .Stopped { reason: .WatchdogExpired }
+    assert zero_alloc_is_stopped(stale_cmd)
+    assert manual_zero == estop_cmd
+    assert zero_alloc_is_stopped(manual_zero)
 }
 
 test "differential-drive kinematics: straight, spin, arc, curvature scaling, and deadman stops" {
@@ -338,6 +476,136 @@ test "saturated scaling is invariant under positive twist rescaling" {
     let b = limits.resolve_command(TwistRequest.new(1_200i32, 7_500i32, 100u64), .Armed, 100u64)
     assert a.status() == .ScaledToLimit
     assert b == a
+}
+
+test "max chassis envelope stays overflow-free at extreme i32 twist corners" {
+    let .Ok(max_limits) = try ChassisLimits.build(
+        MAX_TRACK_WIDTH_MM,
+        MAX_WHEEL_SPEED_MM_PER_S,
+        MAX_WATCHDOG_TIMEOUT_MS,
+    ) else {
+        assert false
+        return
+    }
+
+    let min_max = max_limits.resolve_command(
+        TwistRequest.new(std.i32.MIN, std.i32.MAX, 1_000u64),
+        .Armed,
+        1_000u64,
+    )
+    assert min_max.status() == .ScaledToLimit
+    assert min_max.left_mm_per_s() == -MAX_WHEEL_SPEED_MM_PER_S
+    assert min_max.right_mm_per_s() == 13_333i32
+
+    let max_min = max_limits.resolve_command(
+        TwistRequest.new(std.i32.MAX, std.i32.MIN, 1_000u64),
+        .Armed,
+        1_000u64,
+    )
+    assert max_min.status() == .ScaledToLimit
+    assert max_min.left_mm_per_s() == MAX_WHEEL_SPEED_MM_PER_S
+    assert max_min.right_mm_per_s() == -13_333i32
+
+    let min_min = max_limits.resolve_command(
+        TwistRequest.new(std.i32.MIN, std.i32.MIN, 1_000u64),
+        .Armed,
+        1_000u64,
+    )
+    assert min_min.status() == .ScaledToLimit
+    assert min_min.left_mm_per_s() == 13_333i32
+    assert min_min.right_mm_per_s() == -MAX_WHEEL_SPEED_MM_PER_S
+
+    let max_max = max_limits.resolve_command(
+        TwistRequest.new(std.i32.MAX, std.i32.MAX, 1_000u64),
+        .Armed,
+        1_000u64,
+    )
+    assert max_max.status() == .ScaledToLimit
+    assert max_max.left_mm_per_s() == -13_333i32
+    assert max_max.right_mm_per_s() == MAX_WHEEL_SPEED_MM_PER_S
+}
+
+test "unscaled kinematics truncates fractional subunits toward zero" {
+    let .Ok(limits) = try ChassisLimits.build(240i32, 500i32, 250u64) else {
+        assert false
+        return
+    }
+
+    // +/-1920 subunits (+/-0.96 mm/s) both truncate toward zero.
+    let sub_unit = limits.resolve_command(TwistRequest.new(0i32, 8i32, 100u64), .Armed, 100u64)
+    assert sub_unit.status() == .Active
+    assert sub_unit.left_mm_per_s() == 0i32
+    assert sub_unit.right_mm_per_s() == 0i32
+
+    // Positive fractional: left = 19760/2000 = 9.88 -> 9, right = 20240/2000 = 10.12 -> 10.
+    let pos_frac = limits.resolve_command(TwistRequest.new(10i32, 1i32, 100u64), .Armed, 100u64)
+    assert pos_frac.status() == .Active
+    assert pos_frac.left_mm_per_s() == 9i32
+    assert pos_frac.right_mm_per_s() == 10i32
+
+    // Negative fractional: left = -20240/2000 = -10.12 -> -10, right = -19760/2000 = -9.88 -> -9.
+    let neg_frac = limits.resolve_command(TwistRequest.new(-10i32, 1i32, 100u64), .Armed, 100u64)
+    assert neg_frac.status() == .Active
+    assert neg_frac.left_mm_per_s() == -10i32
+    assert neg_frac.right_mm_per_s() == -9i32
+
+    // Exact saturation boundary: peak == max_num stays Active; peak == max_num + 1 enters ScaledToLimit.
+    let .Ok(tight) = try ChassisLimits.build(1i32, 10i32, 250u64) else {
+        assert false
+        return
+    }
+    let exact_cap = tight.resolve_command(TwistRequest.new(10i32, 0i32, 100u64), .Armed, 100u64)
+    assert exact_cap.status() == .Active
+    assert exact_cap.left_mm_per_s() == 10i32
+    assert exact_cap.right_mm_per_s() == 10i32
+
+    let over_by_one_subunit = tight.resolve_command(TwistRequest.new(10i32, 1i32, 100u64), .Armed, 100u64)
+    assert over_by_one_subunit.status() == .ScaledToLimit
+    assert over_by_one_subunit.left_mm_per_s() == 9i32
+    assert over_by_one_subunit.right_mm_per_s() == 10i32
+}
+
+test "interlock faults take precedence over stale and future timestamps" {
+    let .Ok(limits) = try ChassisLimits.build(240i32, 500i32, 250u64) else {
+        assert false
+        return
+    }
+
+    let fresh_req = TwistRequest.new(400i32, 1_000i32, 1_000u64)
+    let stale_req = TwistRequest.new(400i32, 1_000i32, 750u64)
+    let future_req = TwistRequest.new(400i32, 1_000i32, 1_500u64)
+    let now_ms: u64 = 1_000u64
+
+    // EmergencyStop beats fresh, stale, and future timestamps.
+    for req in [fresh_req, stale_req, future_req] {
+        let cmd = limits.resolve_command(req, .EmergencyStop, now_ms)
+        assert cmd.left_mm_per_s() == 0i32
+        assert cmd.right_mm_per_s() == 0i32
+        assert cmd.is_stopped()
+        assert cmd.status() == .Stopped { reason: .EmergencyStop }
+    }
+
+    // Every BumperTriggered variant beats fresh, stale, and future timestamps.
+    for trigger in [BumperTrigger.Left, BumperTrigger.Right, BumperTrigger.Both] {
+        for req in [fresh_req, stale_req, future_req] {
+            let cmd = limits.resolve_command(req, .BumperTriggered { trigger }, now_ms)
+            assert cmd.left_mm_per_s() == 0i32
+            assert cmd.right_mm_per_s() == 0i32
+            assert cmd.is_stopped()
+            assert cmd.status() == .Stopped { reason: .BumperContact { trigger } }
+        }
+    }
+
+    // When Armed, future timestamp reports TimestampInFuture and stale reports WatchdogExpired.
+    let armed_future = limits.resolve_command(future_req, .Armed, now_ms)
+    assert armed_future.left_mm_per_s() == 0i32
+    assert armed_future.right_mm_per_s() == 0i32
+    assert armed_future.status() == .Stopped { reason: .TimestampInFuture }
+
+    let armed_stale = limits.resolve_command(stale_req, .Armed, now_ms)
+    assert armed_stale.left_mm_per_s() == 0i32
+    assert armed_stale.right_mm_per_s() == 0i32
+    assert armed_stale.status() == .Stopped { reason: .WatchdogExpired }
 }
 
 test "property: kinematics preserves safety interlocks, speed envelope, curvature, and symmetries" {

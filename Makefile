@@ -3,7 +3,7 @@ ifeq ($(origin BLOOD), undefined)
 BLOOD := $(shell \
 	path_blood=$$(command -v blood 2>/dev/null || true); \
 	path_ver=$$(if [ -n "$$path_blood" ]; then "$$path_blood" --version 2>/dev/null || true; fi); \
-	if [ -n "$$path_blood" ] && printf '%s\n' "$$path_ver" | grep -F "blood $(BLOOD_TOOLCHAIN)" >/dev/null 2>&1; then \
+	if [ -n "$$path_blood" ] && printf '%s\n' "$$path_ver" | awk -v want="$(BLOOD_TOOLCHAIN)" 'NR == 1 && $$1 == "blood" && $$2 == want { ok = 1 } END { exit !ok }'; then \
 		echo "$$path_blood"; \
 	elif [ -x "$(HOME)/.blood/toolchains/v$(BLOOD_TOOLCHAIN)/blood" ]; then \
 		echo "$(HOME)/.blood/toolchains/v$(BLOOD_TOOLCHAIN)/blood"; \
@@ -18,7 +18,7 @@ export BLOOD_TOOLCHAIN
 
 .PHONY: help check lint test fuzz compile-fail verify
 
-help: ## List build, lint, formal verification, and compile-fail targets
+help: ## List build, lint, property/fuzz verification, and compile-fail targets
 	@grep -E '^[a-zA-Z_-]+:.*?## ' $(MAKEFILE_LIST) | awk 'BEGIN {FS = ":.*?## "}; {printf "  %-13s %s\n", $$1, $$2}'
 
 check: ## Type-check and capability-check all Blood packages
