@@ -4,22 +4,33 @@ Open-hardware BeagleBone Black brain transplant, formally verified Blood control
 
 `one-esk-nineteen` replaces the stock mainboard inside a Dreame L20 Ultra (`R2253B`) chassis with a BeagleBone Black (`AM3358`) mounted on a 3D-printed standoff tray, retaining the chassis wheel motors with Hall quadrature encoders, mechanical bumper switches, `3.3 V` UART 360-degree LiDAR turret, and `4S` (`14.4 V` nominal) Li-ion battery pack. All control math, safety interlocks, and protocol framing stay in pure `caps: []` Blood (`v0.0.26`) packages, keeping Linux/PRU hardware I/O, clocks, and OTLP telemetry export strictly at the edges.
 
-> **Status:** `one-esk-nineteen` is in initial repository bootstrap. Only the project licences, architectural boundaries, and `cad/` and `hardware/` scope documents are merged on `main` today; no Blood control packages, CAD geometry, or edge runtime code are merged on `main` yet.
+> **Status:** `one-esk-nineteen` is at an early software-first stage. Only the pure differential-drive kinematics and safety-interlock core (`pkg/kinematics`), compile-fail privacy probes, verification Makefile, and Blood `v0.0.26` CI are implemented today, with no LiDAR framing, BeagleBone Black edge runtime, OTLP exporter, CAD geometry, or bench-verified wiring tables yet.
 
 ## Implemented and verified today
 
-- **Dual licensing and governance:** Software, firmware, simulation, and build tooling are licensed under Apache License 2.0 ([LICENSE](LICENSE)); hardware designs and 3D-printable mechanical CAD files under `cad/` and `hardware/` are licensed under CERN Open Hardware Licence Version 2 - Permissive (`CERN-OHL-P-2.0`, [LICENSE-HARDWARE](LICENSE-HARDWARE)).
-- **Architecture and directory scaffolds:** Initial scope and clean-room boundaries for parametric mounting adapters ([cad/README.md](cad/README.md)), electrical interfaces ([hardware/README.md](hardware/README.md)), and repository invariants ([AGENTS.md](AGENTS.md)).
+- **Pure differential-drive kinematics and deadman interlocks (`pkg/kinematics`):** Validated `ChassisLimits` and `WheelCommand` in Blood `v0.0.26` (`caps: []`, pure package) keep private fields constructed via `ChassisLimits.build` and `ChassisLimits.resolve_command`, with zero-allocation (`@budget(max_heap_allocs: 0)`) integer velocity computation (`mm_per_s`, `mrad_per_s`, `ms`) that enforces unconditional zero output on emergency stop, bumper contact, future timestamp skew, or watchdog expiry, and symmetrically scales saturated `(linear, angular)` twists so neither wheel exceeds `max_wheel_mm_per_s` while preserving turn curvature.
+- **Unit, property, and VM shrinking fuzz suites (`pkg/kinematics/verify_tests.blood`):** Verified through `pkg/verify` and `blood test --fuzz 100` across hard wheel speed ceilings, interlock precedence, curvature cross-product bounds, sign/mirror symmetries, pure straight and spin-in-place identities, and `i32.MIN` overflow resistance.
+- **Compile-fail privacy probes (`scripts/test-compile-fail.sh`):** Included in `make verify` via `make compile-fail`, confirming that private struct literals and field reads for `ChassisLimits` and `WheelCommand` are rejected outside `pkg/kinematics` while a positive control compiles cleanly.
+- **Continuous verification (`.github/workflows/blood.yml`):** Pinned Blood `v0.0.26` workflow with locked dependency caching running `make verify` on pushes to `main` and pull requests.
 
 ## Planned scope (not yet implemented)
 
-The items below are planned software, hardware, CAD, and telemetry work. None of them are merged on `main` yet.
+The items below are planned software, hardware, CAD, and telemetry work. None of them are implemented yet.
 
-- **Verified Blood (`v0.0.26`) control core:** Pure `caps: []` packages for differential-drive kinematics, velocity and acceleration envelopes, bumper/emergency-stop/watchdog deadman interlocks (`@budget(max_heap_allocs: 0)` on real-time control hot paths), and `3.3 V` UART LiDAR packet framing, verified with `pkg/verify` property tests, VM shrinking fuzzing, and compile-fail privacy probes.
+- **Acceleration envelopes and `3.3 V` UART LiDAR packet framing:** Additional pure `caps: []` Blood packages for slew-rate limiting and zero-allocation LiDAR frame parsing.
 - **BeagleBone Black (`AM3358`) edge runtime:** Linux and PRU edge adapters driving dual brushed DC wheel motors, decoding Hall quadrature encoders, polling bumper switches, and reading the LiDAR UART stream.
 - **OpenTelemetry robotics telemetry:** Edge `OTLP` export of control loops, wheel velocity commands, safety interlock transitions, and sensor diagnostics to [`otel-desktop-viewer`](https://github.com/CtrlSpice/otel-desktop-viewer).
 - **Parametric mechanical adapters (`cad/`):** 3D-printable BeagleBone Black internal standoff plate and front bumper UVC camera bracket derived from physical chassis measurements.
 - **Clean-room electrical specifications (`hardware/`):** Bench-verified pinouts and interface notes for `4S` power distribution, dual brushed DC motor driver wiring, Hall encoder quadrature inputs, bumper switches, and `3.3 V` LiDAR UART.
+
+## Quick start
+
+Requires [Blood `v0.0.26`](https://github.com/anomalyco/blood/releases/tag/v0.0.26), Clang, and GNU Make:
+
+```bash
+blood pkg fetch
+make verify
+```
 
 ## Contributing policy
 

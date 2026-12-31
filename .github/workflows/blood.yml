@@ -1,0 +1,81 @@
+name: Blood
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      BLOOD_VERSION: '0.0.26'
+      BLOOD_SHA256: '48d8559540831112ae35d5699db990eec5176566eee8e3ac29505fd34e62c1e6'
+      BLOOD_JOBS: '2'
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Verify Clang toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! command -v clang >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y clang
+          fi
+          clang --version
+
+      - name: Cache Blood toolchain
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.blood/toolchains
+          key: blood-toolchain-${{ runner.os }}-${{ runner.arch }}-${{ env.BLOOD_VERSION }}-${{ env.BLOOD_SHA256 }}
+
+      - name: Install Blood toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+          toolchain_dir="${HOME}/.blood/toolchains/v${BLOOD_VERSION}"
+          if [[ ! -x "${toolchain_dir}/blood" || ! -s "${toolchain_dir}/std-store/sysroot.k2" ]]; then
+            archive="${RUNNER_TEMP}/blood-${BLOOD_VERSION}-linux-x86_64.tar.gz"
+            curl -fsSL --retry 3 --retry-delay 2 --retry-all-errors \
+              "https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}/blood-${BLOOD_VERSION}-linux-x86_64.tar.gz" \
+              -o "$archive"
+            echo "${BLOOD_SHA256}  ${archive}" | sha256sum --check -
+            rm -rf "$toolchain_dir"
+            mkdir -p "$toolchain_dir"
+            tar -xzf "$archive" -C "$toolchain_dir"
+            chmod +x "${toolchain_dir}/blood"
+            rm -f "$archive"
+          fi
+          mkdir -p "${HOME}/.blood/bin"
+          ln -sfn "toolchains/v${BLOOD_VERSION}" "${HOME}/.blood/default"
+          ln -sfn "../default/blood" "${HOME}/.blood/bin/blood"
+          echo "${HOME}/.blood/bin" >> "$GITHUB_PATH"
+          "${HOME}/.blood/bin/blood" --version
+
+      - name: Cache Blood locked packages
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/blood/v1/pkgs
+          key: blood-pkgs-${{ runner.os }}-${{ runner.arch }}-${{ env.BLOOD_VERSION }}-${{ hashFiles('package.lock') }}
+
+      - name: Fetch locked Blood packages
+        shell: bash
+        run: blood pkg fetch
+
+      - name: Verify Blood packages, property tests, fuzzers, and compile-fail probes
+        shell: bash
+        run: make verify

@@ -1,0 +1,268 @@
+namespace kinematics
+
+/// Maximum supported wheel-to-wheel track width in millimetres (`10.0 m`).
+/// Keeps differential-drive intermediate products strictly inside signed 64-bit arithmetic
+/// across the full signed 32-bit twist input range.
+pub const MAX_TRACK_WIDTH_MM: i32 = 10_000i32
+
+/// Maximum supported wheel linear velocity in millimetres per second (`20.0 m/s`).
+/// Combined with `MAX_TRACK_WIDTH_MM`, guarantees curvature-preserving scaling products
+/// remain bounded well below `i64.MAX` for every `i32` twist input.
+pub const MAX_WHEEL_SPEED_MM_PER_S: i32 = 20_000i32
+
+/// Exact fixed-point denominator mapping `mrad/s * mm` to `mm/s`:
+/// `v_wheel = v_linear +/- (omega_mrad_per_s * track_width_mm) / 2000`.
+priv const SUBUNITS_PER_MM_PER_S: i64 = 2_000i64
+
+/// Configuration errors rejected before a `ChassisLimits` envelope can exist.
+@derive(Copy, Eq, Show)
+pub enum ChassisConfigError {
+    TrackWidthInvalid
+    MaxWheelSpeedInvalid
+    WatchdogTimeoutInvalid
+}
+
+/// Which mechanical bumper switch(es) are actively triggered.
+@derive(Copy, Eq, Hash, Show)
+pub enum BumperTrigger {
+    Left
+    Right
+    Both
+}
+
+/// Raw hardware switch snapshot sampled at the GPIO edge.
+@derive(Copy, Eq, Show)
+pub struct SafetySwitches {
+    pub estop_active: bool
+    pub left_bumper_pressed: bool
+    pub right_bumper_pressed: bool
+}
+
+/// Hardware safety interlock state sampled at the control edge.
+///
+/// Modelled as a closed sum type so contradictory switch states cannot be represented.
+@derive(Copy, Eq, Hash, Show)
+pub enum SafetyInterlock {
+    Armed
+    BumperTriggered { trigger: BumperTrigger }
+    EmergencyStop
+}
+
+/// Converts a raw GPIO switch snapshot into a canonical `SafetyInterlock`.
+/// `EmergencyStop` always takes priority over mechanical bumper contact.
+@budget(max_heap_allocs: 0)
+pub fn SafetyInterlock.from_switches(switches: SafetySwitches) -> SafetyInterlock {
+    if switches.estop_active {
+        return .EmergencyStop
+    }
+    if switches.left_bumper_pressed && switches.right_bumper_pressed {
+        .BumperTriggered { trigger: .Both }
+    } else if switches.left_bumper_pressed {
+        .BumperTriggered { trigger: .Left }
+    } else if switches.right_bumper_pressed {
+        .BumperTriggered { trigger: .Right }
+    } else {
+        .Armed
+    }
+}
+
+/// Reason why a control tick resolved unconditionally to zero wheel velocity.
+@derive(Copy, Eq, Hash, Show)
+pub enum StopReason {
+    EmergencyStop
+    BumperContact { trigger: BumperTrigger }
+    TimestampInFuture
+    WatchdogExpired
+}
+
+/// Resolution status of a computed wheel velocity command.
+@derive(Copy, Eq, Hash, Show)
+pub enum CommandStatus {
+    Active
+    ScaledToLimit
+    Stopped { reason: StopReason }
+}
+
+/// Unvalidated motion request received from a planner or teleoperation edge.
+@derive(Copy, Eq, Show)
+pub struct TwistRequest {
+    pub linear_mm_per_s: i32
+    pub angular_mrad_per_s: i32
+    pub issued_at_ms: u64
+}
+
+/// Constructs a received `TwistRequest` with integer linear/angular velocity and timestamp.
+@budget(max_heap_allocs: 0)
+pub fn TwistRequest.new(
+    linear_mm_per_s: i32,
+    angular_mrad_per_s: i32,
+    issued_at_ms: u64,
+) -> TwistRequest {
+    TwistRequest {
+        linear_mm_per_s
+        angular_mrad_per_s
+        issued_at_ms
+    }
+}
+
+/// Validated differential-drive chassis geometry, speed ceiling, and deadman watchdog timeout.
+///
+/// Fields are private so callers cannot construct zero/negative geometry, zero speed limits,
+/// or a disabled watchdog timeout.
+@derive(Copy, Eq, Show)
+pub struct ChassisLimits {
+    priv track_width_mm: i32
+    priv max_wheel_mm_per_s: i32
+    priv watchdog_timeout_ms: u64
+}
+
+/// Builds a validated `ChassisLimits` envelope when:
+/// - `0 < track_width_mm <= MAX_TRACK_WIDTH_MM`
+/// - `0 < max_wheel_mm_per_s <= MAX_WHEEL_SPEED_MM_PER_S`
+/// - `watchdog_timeout_ms > 0`
+pub fn ChassisLimits.build(
+    track_width_mm: i32,
+    max_wheel_mm_per_s: i32,
+    watchdog_timeout_ms: u64,
+) -> ChassisLimits fails { ChassisConfigError } {
+    if track_width_mm <= 0i32 || track_width_mm > MAX_TRACK_WIDTH_MM {
+        fail .TrackWidthInvalid
+    }
+    if max_wheel_mm_per_s <= 0i32 || max_wheel_mm_per_s > MAX_WHEEL_SPEED_MM_PER_S {
+        fail .MaxWheelSpeedInvalid
+    }
+    if watchdog_timeout_ms == 0u64 {
+        fail .WatchdogTimeoutInvalid
+    }
+    ChassisLimits {
+        track_width_mm
+        max_wheel_mm_per_s
+        watchdog_timeout_ms
+    }
+}
+
+pub fn ChassisLimits.track_width_mm(limits: ChassisLimits) -> i32 { limits.track_width_mm }
+
+pub fn ChassisLimits.max_wheel_mm_per_s(limits: ChassisLimits) -> i32 { limits.max_wheel_mm_per_s }
+
+pub fn ChassisLimits.watchdog_timeout_ms(limits: ChassisLimits) -> u64 { limits.watchdog_timeout_ms }
+
+/// Returns true iff `issued_at_ms <= now_ms` and elapsed age is strictly less than
+/// `limits.watchdog_timeout_ms`.
+@budget(max_heap_allocs: 0)
+pub fn ChassisLimits.is_command_fresh(
+    limits: ChassisLimits,
+    issued_at_ms: u64,
+    now_ms: u64,
+) -> bool {
+    issued_at_ms <= now_ms && (now_ms - issued_at_ms) < limits.watchdog_timeout_ms
+}
+
+/// Verified differential-drive wheel velocity command ready for the motor edge.
+///
+/// Fields are private so callers outside `pkg/kinematics` cannot forge a wheel command
+/// that bypasses safety interlocks or exceeds `ChassisLimits.max_wheel_mm_per_s`.
+@derive(Copy, Eq, Show)
+pub struct WheelCommand {
+    priv left_mm_per_s: i32
+    priv right_mm_per_s: i32
+    priv status: CommandStatus
+}
+
+/// Constructs an explicit zero-velocity stopped command for a given `StopReason`.
+@budget(max_heap_allocs: 0)
+pub fn WheelCommand.zero(reason: StopReason) -> WheelCommand {
+    WheelCommand {
+        left_mm_per_s: 0i32
+        right_mm_per_s: 0i32
+        status: .Stopped { reason }
+    }
+}
+
+pub fn WheelCommand.left_mm_per_s(cmd: WheelCommand) -> i32 { cmd.left_mm_per_s }
+
+pub fn WheelCommand.right_mm_per_s(cmd: WheelCommand) -> i32 { cmd.right_mm_per_s }
+
+pub fn WheelCommand.status(cmd: WheelCommand) -> CommandStatus { cmd.status }
+
+@budget(max_heap_allocs: 0)
+pub fn WheelCommand.is_stopped(cmd: WheelCommand) -> bool {
+    match cmd.status {
+        .Stopped { .. } => true
+        .Active => false
+        .ScaledToLimit => false
+    }
+}
+
+priv fn abs_i64(value: i64) -> i64 {
+    if value < 0i64 { -value } else { value }
+}
+
+/// Computes safety-interlocked left and right wheel speeds in `mm/s` with zero heap allocations.
+///
+/// Safety priority order (each forces `(0, 0)` unconditionally):
+/// 1. `SafetyInterlock.EmergencyStop`
+/// 2. `SafetyInterlock.BumperTriggered`
+/// 3. Command timestamp ahead of monotonic clock (`request.issued_at_ms > now_ms`)
+/// 4. Watchdog timeout elapsed (`now_ms - request.issued_at_ms >= limits.watchdog_timeout_ms`)
+///
+/// When armed and fresh, computes exact differential-drive wheel velocities in `1/2000 mm/s`
+/// sub-units (`2000 * linear +/- angular * track_width_mm`). If either wheel would exceed
+/// `limits.max_wheel_mm_per_s`, both wheels are scaled symmetrically by the same ratio so the
+/// faster wheel saturates at `+/-max_wheel_mm_per_s` while preserving turn curvature.
+@budget(max_heap_allocs: 0)
+pub fn ChassisLimits.resolve_command(
+    limits: ChassisLimits,
+    request: TwistRequest,
+    interlock: SafetyInterlock,
+    now_ms: u64,
+) -> WheelCommand {
+    match interlock {
+        .EmergencyStop => return WheelCommand.zero(.EmergencyStop)
+        .BumperTriggered { trigger } => return WheelCommand.zero(.BumperContact { trigger })
+        .Armed => ()
+    }
+
+    if request.issued_at_ms > now_ms {
+        return WheelCommand.zero(.TimestampInFuture)
+    }
+
+    let age_ms: u64 = now_ms - request.issued_at_ms
+    if age_ms >= limits.watchdog_timeout_ms {
+        return WheelCommand.zero(.WatchdogExpired)
+    }
+
+    let linear_num: i64 = request.linear_mm_per_s.to_i64() * SUBUNITS_PER_MM_PER_S
+    let angular_delta: i64 = request.angular_mrad_per_s.to_i64() * limits.track_width_mm.to_i64()
+    let left_num: i64 = linear_num - angular_delta
+    let right_num: i64 = linear_num + angular_delta
+
+    let left_mag: i64 = abs_i64(left_num)
+    let right_mag: i64 = abs_i64(right_num)
+    let peak: i64 = if left_mag >= right_mag { left_mag } else { right_mag }
+
+    let max_wheel: i64 = limits.max_wheel_mm_per_s.to_i64()
+    let max_num: i64 = max_wheel * SUBUNITS_PER_MM_PER_S
+
+    if peak <= max_num {
+        let left_mm_per_s: i32 = (left_num / SUBUNITS_PER_MM_PER_S).to_i32()
+        let right_mm_per_s: i32 = (right_num / SUBUNITS_PER_MM_PER_S).to_i32()
+        return WheelCommand {
+            left_mm_per_s
+            right_mm_per_s
+            status: .Active
+        }
+    }
+
+    // Because |left_num|, |right_num| <= 12_000 * 2^31 and max_wheel <= 20_000,
+    // |num * max_wheel| <= ~5.15e17 < i64.MAX (~9.22e18), so scaling cannot overflow.
+    // Dividing by `peak > max_num >= 2000` guarantees zero division-by-zero traps and
+    // cancels the 2000 subunit factor cleanly.
+    let scaled_left: i32 = ((left_num * max_wheel) / peak).to_i32()
+    let scaled_right: i32 = ((right_num * max_wheel) / peak).to_i32()
+    WheelCommand {
+        left_mm_per_s: scaled_left
+        right_mm_per_s: scaled_right
+        status: .ScaledToLimit
+    }
+}
